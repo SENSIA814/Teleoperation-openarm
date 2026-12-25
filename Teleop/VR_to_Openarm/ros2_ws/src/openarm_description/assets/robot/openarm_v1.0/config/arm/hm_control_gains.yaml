@@ -1,0 +1,12 @@
+# HM V1.0 test settings for supported arms. Optional gravity_scale uses the
+# stock V1.0 grippers, without an extra payload. It does not change these gains.
+# Start at 70% of the V1.0 position gains and roughly sqrt(0.7) of the
+# damping gains. These are not calibrated HM values. ID 8 stays read-only.
+# MIT: Kp [Nm/rad], Kd [Nm s/rad].
+joint1: {kp: 49.0, kd: 2.30}
+joint2: {kp: 49.0, kd: 2.10}
+joint3: {kp: 49.0, kd: 1.68}
+joint4: {kp: 42.0, kd: 1.68}
+joint5: {kp: 7.0, kd: 0.59}
+joint6: {kp: 7.0, kd: 0.50}
+joint7: {kp: 7.0, kd: 0.42}

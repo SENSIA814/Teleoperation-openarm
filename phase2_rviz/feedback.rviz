@@ -1,0 +1,84 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+    Help Height: 45
+    Property Tree Widget:
+      Expanded: []
+      Splitter Ratio: 0.5
+    Tree Height: 650
+Visualization Manager:
+  Class: ""
+  Enabled: true
+  Global Options:
+    Background Color: 27; 34; 44
+    Fixed Frame: world
+    Frame Rate: 40
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Base grid
+      Enabled: true
+      Value: true
+      Plane: XY
+      Cell Size: 0.1
+      Plane Cell Count: 14
+      Color: 108; 136; 162
+      Alpha: 0.35
+      Reference Frame: world
+    - Class: rviz_default_plugins/RobotModel
+      Name: OpenArm V1.0
+      Alpha: 1
+      Enabled: true
+      Value: true
+      Visual Enabled: true
+      Collision Enabled: false
+      Description Source: Topic
+      Description Topic:
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Depth: 1
+        Value: /robot_description
+      Links:
+        All Links Enabled: true
+      Update Interval: 0
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Joint angles
+      Enabled: true
+      Value: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /openarm_readonly/labels
+      Namespaces: {}
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.42
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0.415
+      Near Clip Distance: 0.01
+      Pitch: 0.18
+      Target Frame: world
+      Yaw: 3.14159
+      Value: Orbit (rviz)
+    Saved: ~
+Window Geometry:
+  Height: 990
+  Width: 1640
+  Hide Left Dock: true
+  Hide Right Dock: true
+  X: 55
+  Y: 65

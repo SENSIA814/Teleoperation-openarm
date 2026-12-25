@@ -1,0 +1,23 @@
+# ROS 2 / colcon outputs
+build/
+install/
+log/
+diagnostics/
+.build
+.build.lock
+.cli11/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Per-device calibration, credentials and local editor settings
+grippers.local.json
+*.pem
+*.key
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
