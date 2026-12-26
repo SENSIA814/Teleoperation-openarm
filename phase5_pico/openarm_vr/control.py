@@ -35,17 +35,16 @@ class Controller(Node):
         self.log_dir = args.log_dir
         self.actual, self.hands = {}, {}
         self.robot_time = self.input_time = self.ik_ms = self.check_ms = 0.
-        self.feedback_age_at_receive = 0.
         self.start_time = self.last_step = time.monotonic()
         self.session = None
         self.sequence = self.iterations = 0
-        self.enabled = False
+        self.enabled = False  # PC switch. Only the enable service changes it.
+        self.tracking_seen = False
         self.home = Home(self.start_time, startup=True) if self.mode != 'preview' else None
         self.home_done = self.mode == 'preview'
         self.grips = Grips(urdf if self.mode == 'real' and args.grippers else None)
         self.pending = None
         self.blocked = True
-        self.incomplete_since = None
         self.last_pause = ''
         self.message = '等待手柄和机械臂反馈'
         self.validity = self.create_client(GetStateValidity, '/check_state_validity')
@@ -110,19 +109,19 @@ class Controller(Node):
         self.grips.reset()
         self.follow.reset()
         self.blocked = True
-
-    def pause(self, reason):
-        interrupted = self.enabled or (self.home is not None and not self.home_done)
-        self.stop_output()
-        self.incomplete_since = None
         if self.home:
             self.home.cancel(self.validity)
             self.home = None
-        self.enabled = False
+
+    def hold(self, reason):
+        """Discard all work in flight without changing the operator's switch."""
+        interrupted = (self.enabled and not self.blocked) or self.home is not None
+        if not self.blocked or self.pending or self.home:
+            self.stop_output()
         self.message = reason
         if interrupted:
             self.last_pause = reason
-            self.event('pause', reason)
+            self.event('tracking_hold', reason)
 
     def on_input(self, msg):
         try:
@@ -133,55 +132,47 @@ class Controller(Node):
             if session == self.session and (seq <= self.sequence or stamp <= self.input_time):
                 raise ValueError('手柄数据乱序')
             hands = controllers(data)
-            previous_time = self.input_time
+            if len(hands) == 2:
+                self.tracking_seen = True
             fresh = session == self.session and 0 < stamp - self.input_time < FRESH
             pressed_a = (fresh and len(self.hands) == 2 and self.hands['right'].a is False
                          and 'right' in hands and hands['right'].a is True)
-            if not fresh and not (self.home and self.home.startup):
-                self.pause('头显连接已切换，请重新开启' if session != self.session
-                           else '手柄数据间隔达到 200 ms，请重新开启')
+            if self.session is not None and not fresh and not (self.home and self.home.startup):
+                self.hold('头显连接已切换' if session != self.session else '手柄数据间隔达到 200 ms')
             self.input_time, self.session, self.sequence = stamp, session, seq
             self.hands = hands
             if self.finger:
                 self.grips.observe(hands, self.enabled and not self.blocked and len(hands) == 2)
             if self.home and self.home.startup:
                 return
-            if self.incomplete_since is not None and time.monotonic() - self.incomplete_since >= FRESH:
-                self.pause('双手柄定位中断达到 200 ms，请重新开启')
             if len(hands) != 2:
-                if self.enabled:
-                    if self.incomplete_since is None:
-                        # Never finish a queued command or retain clutch anchors across a gap.
-                        self.stop_output()
-                        self.incomplete_since = previous_time
-                        self.message = '手柄定位短暂丢失，保持最后目标'
-                        self.event('tracking_hold', self.message)
-                    return
-                self.pause('等待双手柄定位，恢复后重新开启跟随')
+                self.hold('等待左右手柄同时定位')
                 return
-            if self.incomplete_since is not None:
-                self.incomplete_since = None
-                self.message = '定位已恢复，请先松开两侧中指、食指和 A 键'
-                self.event('tracking_restored', self.message)
             if self.home:
                 return
+            # Require a neutral frame *after* recovery, including after a
+            # reconnect. A held button cannot move an arm or initiate a return.
+            if self.enabled and self.blocked:
+                if not self.released() or not self.robot_ready(time.monotonic()):
+                    return
+                self.last_step = time.monotonic()
+                self.last_pause = ''
+                self.message = '按键已松开，可重新握持' if self.home_done else '屈肘未完成，请按右手 A 重试'
+                self.event('released', self.message)
             if pressed_a and self.mode != 'preview' and self.healthy(time.monotonic()):
-                self.pause('已暂停跟随，准备屈肘回位')
+                self.stop_output()
+                self.message = '准备屈肘回位，夹爪保持'
                 self.event('return', '右手 A 键请求双臂回位')
                 self.home_done = False
                 self.home = Home(time.monotonic(), startup=False)
                 return
-            if self.enabled and self.blocked and not self.released():
-                return
             if self.follow.observe(hands):
                 self.cancel_checks()
             if self.released():
-                if self.enabled and self.blocked:
-                    self.event('released', '按键已松开，可重新握持')
                 self.blocked = False
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
             self.hands = {}
-            self.pause(f'已暂停，手柄数据异常 {exc}')
+            self.hold(f'手柄数据异常 {exc}')
 
     def on_robot(self, msg):
         q = dict(zip(msg.name, msg.position))
@@ -189,11 +180,10 @@ class Controller(Node):
                - msg.header.stamp.nanosec) * 1e-9
         if not -.05 <= age < FRESH or not all(math.isfinite(q.get(n, math.nan)) for n in NAMES):
             self.robot_time = 0.
-            self.pause('关节反馈过期或不完整')
+            self.hold('关节反馈过期或不完整')
             return
         self.actual = {n: q[n] for n in NAMES}
         self.robot_time = time.monotonic()
-        self.feedback_age_at_receive = max(0., age)
 
     def released(self):
         return len(self.hands) == 2 and all(not h.grip and h.trigger <= .05 and h.a is not True
@@ -223,33 +213,34 @@ class Controller(Node):
             return '当前为只读预览'
         if not self.home_done:
             return '屈肘未完成，若已暂停，请按右手 A 重试'
-        if now - self.input_time >= FRESH:
-            return '等待头显 XR 实时数据' if not self.input_time else '手柄数据中断达到 200 ms'
-        if len(self.hands) != 2:
-            return '等待左右手柄同时定位'
-        if not self.released():
-            return '请先松开两侧中指、食指和右手 A 键'
+        if not self.tracking_seen:
+            return '等待首次识别左右手柄'
         return self.robot_issue(now)
 
     def enable(self, req, reply):
         if not req.data:
-            self.pause('屈肘已停止，按右手 A 重新回位' if not self.home_done else '已暂停跟随，保持最后指令')
+            self.stop_output()
+            self.enabled = False
+            self.last_pause = ''
+            self.message = '屈肘已停止，按右手 A 重新回位' if not self.home_done else '已断开跟随，保持最后指令'
             reply.success = True
+        elif self.enabled:
+            reply.success = True
+            reply.message = self.message
+            return reply
         elif issue := self.start_issue(time.monotonic()):
             reply.success = False
             reply.message = issue
             self.event('start_refused', issue)
             return reply
         else:
-            self.cancel_checks()
-            self.follow.reset()
-            self.grips.reset()
+            self.stop_output()
             self.enabled = True
-            self.blocked = False
             self.last_pause = ''
-            self.incomplete_since = None
             self.last_step = time.monotonic()
-            self.message = '跟随已开启，按住对应侧握键移动'
+            self.blocked = not (self.healthy(self.last_step) and self.released())
+            self.message = ('跟随已开启，等待双手柄定位并松开握键、扳机和 A 键' if self.blocked
+                            else '跟随已开启，按住对应侧握键移动')
             reply.success = True
         reply.message = self.message
         self.event('start_accepted' if req.data else 'stop_requested', self.message)
@@ -299,16 +290,20 @@ class Controller(Node):
         sent = []
         if self.enabled:
             self.send_arms(candidate, active)
-            for side, goal in changing.items():
+            for side, (start, goal) in changing.items():
                 q = candidate[FINGERS[side]]
                 before = self.grips.held.get(side, self.actual[FINGERS[side]])
-                # A reversed trigger cancels this pending increment immediately.
-                if (opening(self.hands[side].trigger) - before) * (goal - before) <= 0:
+                # After a reversal the ramp may start at feedback, far from
+                # the previous command. Check the trigger against that start.
+                trigger = self.hands[side].trigger
+                latest = opening(trigger)
+                if ((latest != goal and (latest - start) * (goal - start) <= 0)
+                        or (side not in self.grips.engaged and not self.grips.can_pickup(
+                            side, trigger, self.actual[FINGERS[side]]))):
                     candidate[FINGERS[side]] = before
                     continue
                 self.finger[side].publish(Float64MultiArray(data=[q]))
-                self.grips.held[side] = q
-                self.grips.sent[side] += 1
+                self.grips.commit(side, q)
                 sent.append(side)
         if not active and not sent:
             return True
@@ -327,10 +322,10 @@ class Controller(Node):
         now = time.monotonic()
         try:
             if (self.enabled and not self.blocked and self.home is None and self.home_done
-                    and self.incomplete_since is None and self.healthy(now)):
+                    and self.healthy(now)):
                 self.finish(now)
         except Exception as exc:
-            self.pause(f'已暂停，{exc}')
+            self.hold(str(exc))
             self.get_logger().warning(self.message, throttle_duration_sec=1.)
 
     def tick(self):
@@ -341,20 +336,17 @@ class Controller(Node):
             if self.home:
                 if self.home.tick(self, now):
                     self.home_done = True
-                    self.pause('屈肘到位，松开握键和扳机后可开启跟随')
+                    self.stop_output()
+                    self.message = ('屈肘到位，松开握键、扳机和 A 键后可重新接管' if self.enabled
+                                    else '屈肘到位，可在电脑面板开启跟随')
                     self.last_pause = ''
                     self.event('homed', self.message)
                 return
             if not self.home_done:
                 return
-            if self.incomplete_since is not None:
-                issue = self.robot_issue(now)
-                if issue or now - self.incomplete_since >= FRESH:
-                    self.pause(issue or '双手柄定位中断达到 200 ms，请重新开启')
-                return
             if not self.healthy(now):
-                if self.enabled or self.pending or not self.blocked:
-                    self.pause(self.robot_issue(now) or '手柄数据中断达到 200 ms，请重新开启')
+                if self.pending or not self.blocked:
+                    self.hold(self.robot_issue(now) or '手柄数据中断达到 200 ms')
                 return
             if self.blocked:
                 return
@@ -364,8 +356,7 @@ class Controller(Node):
             self.last_step = now
             base, candidate, velocity, active = self.follow.propose(
                 self.actual, self.hands, self.enabled, dt)
-            changing = (self.grips.propose(self.hands, self.actual, base, candidate, dt,
-                                           now - self.robot_time + self.feedback_age_at_receive)
+            changing = (self.grips.propose(self.hands, self.actual, base, candidate, dt)
                         if self.enabled and self.finger else {})
             if not active and not changing:
                 if self.enabled:
@@ -388,7 +379,7 @@ class Controller(Node):
                 for future in checks:
                     future.add_done_callback(lambda _, pending=work: self.finish_left(pending))
         except Exception as exc:
-            self.pause(f'已暂停，{exc}')
+            self.hold(str(exc))
             self.get_logger().warning(self.message, throttle_duration_sec=1.)
 
     def publish_status(self):
@@ -396,15 +387,20 @@ class Controller(Node):
         connected = now - self.input_time < FRESH and len(self.hands) == 2
         issue = '' if self.enabled else self.start_issue(now)
         ready = not self.enabled and not issue
-        mode = 'VR' if self.enabled else ('PREVIEW' if self.mode == 'preview' else 'HOLD')
+        holding = self.enabled and (self.blocked or not self.home_done or not self.healthy(now))
+        mode = 'VR' if self.enabled and not holding else ('PREVIEW' if self.mode == 'preview' else 'HOLD')
+        message = self.message
+        if holding and self.home_done:
+            message = self.robot_issue(now) or ('等待双手柄实时定位' if not connected
+                                                else '请松开两侧中指、食指和右手 A 键后再接管')
         if self.home:
             mode = 'HOMING'
         if now - self.robot_time >= FRESH:
             mode = 'DISCONNECTED'
         report = dict(time=time.time(), connected=connected, enabled=self.enabled, ready=ready,
                       age_ms=(now-self.input_time)*1000. if self.input_time else None,
-                      robot_mode=mode, simulation=self.mode == 'simulate', message=self.message,
-                      last_pause=self.last_pause, start_issue=issue, tracking_hold=self.enabled and self.blocked,
+                      robot_mode=mode, simulation=self.mode == 'simulate', message=message,
+                      last_pause=self.last_pause, start_issue=issue, tracking_hold=holding,
                       grippers=bool(self.finger), homed=self.home_done and self.mode != 'preview',
                       grips={s: h.grip for s, h in self.hands.items()},
                       triggers={s: h.trigger for s, h in self.hands.items()},
@@ -418,7 +414,7 @@ class Controller(Node):
             # runs on the 10 Hz status timer, outside the driver write loop.
             sample = dict(time=report['time'], frame=self.sequence, enabled=self.enabled,
                           tracking_hold=report['tracking_hold'], scene_ms=round(self.check_ms, 2),
-                          left_advance_mm=round(self.grips.left_advance * 1000, 3), **state)
+                          **state)
             try:
                 with (self.log_dir / 'grippers.jsonl').open('a', encoding='utf-8') as out:
                     out.write(json.dumps(sample, separators=(',', ':')) + '\n')

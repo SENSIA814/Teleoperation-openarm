@@ -62,7 +62,8 @@ class OpenArmHM final : public hardware_interface::SystemInterface {
             if (joint.command_interfaces.front().name != "position")
               throw std::runtime_error("invalid ID 8 interface");
             grippers_[j / 8].configure(std::stod(p.at(side + "_closed")),
-                                      std::stod(p.at(side + "_open")), side == "right");
+                                      std::stod(p.at(side + "_open")), side == "right",
+                                      hm::Gripper::Profile::Pico);
           }
           continue;
         }
@@ -370,7 +371,7 @@ class OpenArmHM final : public hardware_interface::SystemInterface {
             stats.ref_min = std::min(stats.ref_min, g.reference);
             stats.ref_max = std::max(stats.ref_max, g.reference);
             stats.peak_torque = std::max(stats.peak_torque, std::abs(s.torque));
-            if (g.command_kp > hm::Gripper::kp) ++stats.assisted_cycles;
+            if (g.assisting) ++stats.assisted_cycles;
           }
           a.q = g.position(s.position);
           a.dq = s.velocity * hm::Gripper::stroke / g.span;

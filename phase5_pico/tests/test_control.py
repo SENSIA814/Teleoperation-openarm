@@ -74,11 +74,11 @@ class GateTest(TestCase):
         c.follow = Follower(None, .5)
         c.start_time = 1.
         c.robot_time = c.controllers_ok = 10.
-        c.feedback_age_at_receive = 0.
         c.input_time = c.sequence = 0
         c.session = c.pending = None
         c.home, c.home_done = None, True
-        c.incomplete_since, c.last_pause = None, ''
+        c.blocked, c.tracking_seen, c.last_pause = True, False, ''
+        c.iterations = c.ik_ms = c.check_ms = 0
         c.event = MagicMock()
         c.grips, c.finger = Grips(), {}
         c.enabled = False
@@ -98,22 +98,64 @@ class GateTest(TestCase):
     def arm(self):
         return self.c.enable(SetBool.Request(data=True), SetBool.Response()).success
 
+    def disconnect(self):
+        self.assertTrue(self.c.enable(SetBool.Request(data=False), SetBool.Response()).success)
+        self.assertFalse(self.c.enabled)
+
+    def report(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            self.c.log_dir = Path(directory)
+            self.c.status = MagicMock()
+            with patch.object(self.c, 'show'):
+                self.c.publish_status()
+            return json.loads(self.c.status.publish.call_args.args[0].data)
+
     def stage(self):
         f = MagicMock()
         f.done.return_value = False
         self.c.pending = (9.98, 9.95, 9.96, self.c.actual, {}, ['right'], {}, [f])
         return f
 
-    def test_preview_and_held_buttons_cannot_start(self):
+    def test_preview_no_first_pair_or_unready_robot_cannot_start(self):
         self.c.mode = 'preview'
         self.assertFalse(self.arm())
         self.c.mode = 'real'
+        self.c.tracking_seen = False
+        self.assertFalse(self.arm())
+        self.frame(2)
+        self.c.controllers_ok = 0.
+        self.assertFalse(self.arm())
+
+    def test_pc_switch_with_held_buttons_waits_for_neutral(self):
         self.frame(2, trigger=.15)
-        self.assertFalse(self.arm())
-        self.frame(3, grip=True)
-        self.assertFalse(self.arm())
-        self.frame(4)
         self.assertTrue(self.arm())
+        self.assertTrue(self.c.blocked)
+        self.frame(3, grip=True)
+        self.frame(4, a=True)
+        self.assertIsNone(self.c.home)
+        self.assertTrue(self.c.blocked)
+        self.frame(5)
+        self.assertFalse(self.c.blocked)
+
+    def test_click_during_timeout_then_recover_without_second_click(self):
+        self.now.return_value = self.c.robot_time = 10.25
+        self.c.tick()
+        self.assertTrue(self.report()['ready'])
+        self.assertTrue(self.arm())
+        status = self.report()
+        self.assertTrue(status['enabled'] and status['tracking_hold'])
+        self.assertFalse(status['connected'] or status['ready'])
+        self.assertEqual(status['robot_mode'], 'HOLD')
+        self.frame(31, grip=True, trigger=.8)
+        self.c.tick()
+        self.assertTrue(self.c.blocked)
+        self.frame(32)
+        self.assertFalse(self.report()['tracking_hold'])
+        self.assertTrue(self.c.enabled)
+        self.assertFalse(self.c.follow.refs)
+        self.assertFalse(self.c.grips.engaged)
 
     def test_release_and_reconnect_drop_pending_solutions(self):
         self.assertTrue(self.arm())
@@ -126,24 +168,66 @@ class GateTest(TestCase):
         self.frame(4, grip=True)
         self.stage()
         self.frame(5, session='two', grip=True)
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
         self.assertIsNone(self.c.pending)
-        self.assertFalse(self.arm())
+        self.frame(6, session='two')
+        self.assertFalse(self.c.blocked)
         self.c.arm['right'].publish.assert_not_called()
 
     def test_late_frames_and_lost_tracking(self):
         self.assertTrue(self.arm())
         self.frame(2, grip=True)
         self.frame(2, grip=True)
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
         self.frame(3)
-        self.assertTrue(self.arm())
+        self.assertFalse(self.c.blocked)
         self.stage()
-        self.now.return_value = 10.25
+        self.now.return_value = self.c.robot_time = 10.25
         self.c.tick()
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.assertIn('200 ms', self.c.last_pause)
         self.assertFalse(self.c.hands)
         self.assertIsNone(self.c.pending)
+        self.now.return_value = self.c.robot_time = self.c.controllers_ok = 70.
+        self.c.tick()
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.frame(6009)
+        self.assertTrue(self.c.enabled and not self.c.blocked)
+
+    def test_gap_detected_by_input_before_tick_discards_old_target(self):
+        self.assertTrue(self.arm())
+        self.frame(2, grip=True)
+        self.c.follow.refs['left'] = object()
+        self.c.grips.engaged.add('left')
+        pending = self.stage()
+        self.now.return_value = self.c.robot_time = 10.3
+        self.frame(38, grip=True, trigger=.8, a=True)
+        self.c.tick()
+        self.c.validity.remove_pending_request.assert_called_once_with(pending)
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.assertFalse(self.c.follow.refs or self.c.grips.engaged or self.c.home)
+        self.frame(39)
+        self.assertFalse(self.c.blocked)
+
+    def test_pose_jump_holds_until_release_and_pc_disconnect_wins(self):
+        self.assertTrue(self.arm())
+        self.frame(2, grip=True)
+        self.stage()
+        self.frame(3, grip=True, angle=1.2)
+        self.assertIn('跳变', self.c.last_pause)
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.assertIsNone(self.c.pending)
+        self.frame(4, grip=True)
+        self.assertTrue(self.c.blocked)
+        self.frame(5)
+        self.assertTrue(self.c.enabled and not self.c.blocked)
+        self.partial(6, 9.96)
+        self.disconnect()
+        self.frame(7, session='new')
+        self.frame(8, session='new', grip=True, trigger=.7)
+        self.assertFalse(self.c.enabled)
+        for pub in self.c.arm.values():
+            pub.publish.assert_not_called()
 
     def partial(self, seq, stamp):
         data = dict(**pair(grip=True, trigger=.7), received_monotonic=stamp,
@@ -173,7 +257,7 @@ class GateTest(TestCase):
         for pub in self.c.arm.values():
             pub.publish.assert_not_called()
 
-    def test_partial_packets_cannot_extend_tracking_deadline(self):
+    def test_partial_packets_keep_output_blocked_until_both_hands_return(self):
         self.assertTrue(self.arm())
         self.partial(2, 9.94)
         self.now.return_value = 10.08
@@ -182,14 +266,10 @@ class GateTest(TestCase):
         self.assertTrue(self.c.enabled)
         self.now.return_value = 10.115
         self.c.tick()
-        self.assertFalse(self.c.enabled)
-        reason = self.c.last_pause
-        self.assertIn("200 ms", reason)
+        self.assertTrue(self.c.enabled and self.c.blocked)
         self.frame(20)
         self.assertTrue(self.c.released())
-        self.assertFalse(self.c.enabled)
-        self.assertEqual(self.c.last_pause, reason)
-        self.assertTrue(self.arm())
+        self.assertTrue(self.c.enabled and not self.c.blocked)
         self.assertEqual(self.c.last_pause, "")
 
     def test_tracking_gap_cannot_delay_robot_fault(self):
@@ -197,8 +277,16 @@ class GateTest(TestCase):
         self.partial(2, 9.93)
         self.c.robot_time = 0.
         self.c.tick()
-        self.assertFalse(self.c.enabled)
-        self.assertIn("关节反馈", self.c.last_pause)
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.assertIn("关节反馈", self.report()['message'])
+        self.frame(3)
+        self.assertTrue(self.c.blocked)
+        self.c.robot_time = 10.
+        self.frame(4, grip=True, a=True)
+        self.assertTrue(self.c.blocked)
+        self.assertIsNone(self.c.home)
+        self.frame(5)
+        self.assertFalse(self.c.blocked)
 
     def test_scene_rejection_and_timeout_do_not_publish(self):
         self.assertTrue(self.arm())
@@ -210,7 +298,7 @@ class GateTest(TestCase):
             f.result.return_value = SimpleNamespace(valid=valid, contacts=[])
             self.now.return_value = 10.1 if valid else 10.
             self.c.tick()
-            self.assertFalse(self.c.enabled)
+            self.assertTrue(self.c.enabled and self.c.blocked)
             self.assertIsNone(self.c.pending)
             self.assertFalse(self.c.follow.command)
             for pub in self.c.arm.values():
@@ -218,7 +306,7 @@ class GateTest(TestCase):
             if not valid:
                 self.now.return_value = 10.
                 self.frame(3)
-                self.assertTrue(self.arm())
+                self.assertFalse(self.c.blocked)
                 self.frame(4, grip=True)
 
     def test_trigger_before_enable_only_changes_visual_fingers(self):
@@ -273,10 +361,70 @@ class GateTest(TestCase):
 
     def test_left_completion_after_pause_never_publishes(self):
         checks = self.left_only_request()
-        self.c.pause('pause')
+        self.disconnect()
         for future in checks:
             future.set_result(SimpleNamespace(valid=True))
         self.c.finger['left'].publish.assert_not_called()
+
+    def test_recovery_discards_old_gripper_work_and_needs_new_squeeze(self):
+        checks = self.left_only_request()
+        c = self.c
+        c.grips.held['left'] = c.actual[FINGERS['left']] = .022
+        self.now.return_value = c.robot_time = 10.3
+        c.tick()
+        self.assertTrue(c.enabled and c.blocked)
+        old = list(checks)
+        self.frame(36, grip=True, trigger=.9)
+        c.tick()
+        self.frame(37)
+        c.tick()
+        for future in old:
+            future.set_result(SimpleNamespace(valid=True))
+        self.assertFalse(c.blocked or c.grips.engaged)
+        self.assertEqual(c.grips.held['left'], .022)
+        c.finger['left'].publish.assert_not_called()
+        self.frame(38, trigger=.9)
+        c.hands['right'].trigger = 0.
+        self.now.return_value = 10.31
+        c.tick()
+        for future in checks[len(old):]:
+            future.set_result(SimpleNamespace(valid=True))
+        c.finger['left'].publish.assert_called_once()
+        self.assertGreater(c.grips.held['left'], .022)
+        c.finger['right'].publish.assert_not_called()
+
+    def test_new_grip_after_gap_starts_from_last_command_and_new_pose(self):
+        c = self.c
+        model = c.follow.model = MagicMock()
+        model.fk.return_value = pin.SE3.Identity()
+        model.bounds = dict.fromkeys(NAMES, (-2., 2.))
+        model.solve.side_effect = lambda s, goal, base: {k: base[k] for k in JOINTS[s]}
+        c.show = MagicMock()
+        c.scene_check = MagicMock()
+        c.scene_check.return_value.done.return_value = True
+        c.scene_check.return_value.result.return_value.valid = True
+        self.assertTrue(self.arm())
+        self.frame(2, grip=True)
+        c.follow.command[JOINTS['left'][0]] = .25
+        c.follow.velocity[JOINTS['left'][0]] = .6
+        c.follow.refs['left'] = (pin.SE3.Identity(), pin.SE3.Identity())
+        self.now.return_value = c.robot_time = 10.3
+        c.tick()
+        self.frame(36, grip=True, angle=2.)
+        c.tick()
+        self.frame(37, angle=2.)
+        c.tick()
+        self.assertFalse(c.follow.velocity or c.follow.refs)
+        c.arm['left'].publish.assert_not_called()
+        self.frame(38, grip=True, angle=2.)
+        self.now.return_value = 10.31
+        c.tick()
+        self.now.return_value = 10.32
+        c.tick()
+        c.arm['left'].publish.assert_called_once()
+        self.assertAlmostEqual(c.arm['left'].publish.call_args.args[0].data[0], .25)
+        for call in model.solve.call_args_list:
+            np.testing.assert_allclose(call.args[1].rotation, np.eye(3), atol=1e-10)
 
     def test_left_completion_after_reverse_never_publishes(self):
         checks = self.left_only_request()
@@ -285,12 +433,12 @@ class GateTest(TestCase):
             future.set_result(SimpleNamespace(valid=True))
         self.c.finger['left'].publish.assert_not_called()
 
-    def test_left_completion_after_failed_scene_check_pauses(self):
+    def test_left_completion_after_failed_scene_check_holds(self):
         checks = self.left_only_request()
         for i, future in enumerate(checks):
             future.set_result(SimpleNamespace(valid=i != 0, contacts=[]))
         self.c.finger['left'].publish.assert_not_called()
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
 
     def test_left_completion_after_feedback_timeout_never_publishes(self):
         checks = self.left_only_request()
@@ -299,7 +447,7 @@ class GateTest(TestCase):
             future.set_result(SimpleNamespace(valid=True))
         self.c.finger['left'].publish.assert_not_called()
         self.c.tick()
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
 
     def test_reversed_trigger_during_scene_check_is_not_reported_as_sent(self):
         c = self.c
@@ -317,30 +465,112 @@ class GateTest(TestCase):
         self.assertTrue(c.finish(10.))
         self.assertEqual(c.iterations, 0)
         self.assertFalse(c.grips.held)
+        self.assertFalse(c.grips.engaged)
         c.show.assert_not_called()
         for s in SIDES:
             c.finger[s].publish.assert_not_called()
             self.assertEqual(c.grips.sent[s], 0)
             self.assertAlmostEqual(c.grips.live_peak[s], .8)
 
-    def test_right_a_cancels_checks_and_never_rearms_on_its_own(self):
+    def test_unpublished_pickup_does_not_bypass_right_trigger_threshold(self):
+        c = self.c
+        c.grips = Grips(ReadyAndFingerTest.urdf)
+        c.finger = {s: MagicMock() for s in SIDES}
+        c.show = MagicMock()
+        self.assertTrue(self.arm())
+        c.actual[FINGERS['right']] = .022
+        c.grips.held['right'] = .044
+        self.frame(2, trigger=.8)
+        c.hands['left'].trigger = 0.
+        candidate = c.actual.copy()
+        moves = c.grips.propose(c.hands, c.actual, {}, candidate, .01)
+        self.assertEqual(set(moves), {'right'})
+        f = MagicMock()
+        f.done.return_value = f.result.return_value.valid = True
+        c.pending = (9.98, 9.95, 9.96, candidate, {}, [], moves, [f])
+        self.frame(3, trigger=.3)
+        c.hands['left'].trigger = 0.
+        self.assertTrue(c.finish(10.))
+        self.assertFalse(c.grips.engaged)
+        self.assertFalse(c.grips.propose(c.hands, c.actual, {}, {}, .01))
+        c.finger['right'].publish.assert_not_called()
+        self.assertEqual(c.grips.held['right'], .044)
+
+    def test_second_reversal_during_scene_check_cancels_rebased_step(self):
+        c = self.c
+        c.finger = {s: MagicMock() for s in SIDES}
+        c.show = MagicMock()
+        self.assertTrue(self.arm())
+        self.frame(2, trigger=0.)
+        c.grips.engaged.update(SIDES)
+        for s in SIDES:
+            c.actual[FINGERS[s]] = .022
+            c.grips.held[s] = .044
+        candidate = c.actual.copy()
+        moves = c.grips.propose(c.hands, c.actual, {}, candidate, .01)
+        self.assertEqual(set(moves), set(SIDES))
+        f = MagicMock()
+        f.done.return_value = f.result.return_value.valid = True
+        c.pending = (9.98, 9.95, 9.96, candidate, {}, [], moves, [f])
+        # 75% is above feedback but still below the old 100% command.
+        self.frame(3, trigger=.75)
+        self.assertTrue(c.finish(10.))
+        for s in SIDES:
+            c.finger[s].publish.assert_not_called()
+            self.assertEqual(c.grips.held[s], .044)
+
+    def test_right_a_keeps_switch_and_pc_can_stop_return(self):
         self.assertTrue(self.arm())
         self.frame(2, grip=True, trigger=.5)
         pending = self.stage()
         self.frame(3, grip=True, trigger=.5, a=True)
         self.c.validity.remove_pending_request.assert_called_once_with(pending)
-        self.assertFalse(self.c.enabled)
+        self.assertTrue(self.c.enabled and self.c.blocked)
         home = self.c.home
         self.assertIsNotNone(home)
         self.frame(4, a=True)
         self.assertIs(home, self.c.home)
         self.frame(5)
-        self.assertFalse(self.arm())
-        self.assertTrue(self.c.enable(SetBool.Request(data=False), SetBool.Response()).success)
+        self.assertTrue(self.c.blocked)
+        self.disconnect()
         self.assertIsNone(self.c.home)
         self.assertFalse(self.arm())
         self.frame(6, a=True)
         self.assertIsNotNone(self.c.home)
+        self.assertFalse(self.c.enabled)
+
+    def test_completed_return_preserves_either_pc_setting(self):
+        for enabled, seq in ((False, 2), (True, 6)):
+            if enabled:
+                self.assertTrue(self.arm())
+            self.frame(seq, a=True)
+            self.c.home.tick = MagicMock(return_value=True)
+            self.c.tick()
+            self.assertTrue(self.c.blocked and self.c.home_done)
+            self.frame(seq+1, grip=True, trigger=.8)
+            self.assertTrue(self.c.blocked)
+            self.frame(seq+2)
+            self.assertFalse(self.c.blocked)
+            self.assertEqual(self.c.enabled, enabled)
+
+    def test_missing_hand_during_return_cancels_motion_until_fresh_a(self):
+        self.assertTrue(self.arm())
+        self.frame(2, a=True)
+        check = MagicMock()
+        check.done.return_value = False
+        self.c.home.pending.append(check)
+        self.partial(3, 9.93)
+        self.c.validity.remove_pending_request.assert_called_once_with(check)
+        self.frame(4, a=True)
+        self.assertIsNone(self.c.home)
+        self.assertTrue(self.c.enabled and self.c.blocked)
+        self.frame(5)
+        self.c.tick()
+        self.assertFalse(self.c.home_done)
+        self.assertTrue(self.report()['tracking_hold'])
+        self.frame(6, a=True)
+        self.assertIsNotNone(self.c.home)
+        self.assertTrue(self.c.enabled)
 
     def test_a_held_on_connection_or_in_preview_never_moves(self):
         self.frame(2, session='new', a=True)
@@ -408,7 +638,7 @@ class ReadyAndFingerTest(TestCase):
         <param name="right_closed">0.078</param><param name="right_open">1.153</param>
         </hardware></ros2_control></robot>"""
 
-    def test_obstructed_real_fingers_use_motor_limit_even_with_timer_jitter(self):
+    def test_stalled_fingers_reach_trigger_targets_despite_timer_jitter(self):
         for dt in (.01, .0101, .02, .025):
             g = Grips(self.urdf)
             actual = {n: .022 for n in FINGERS.values()}
@@ -417,48 +647,51 @@ class ReadyAndFingerTest(TestCase):
             hands['right'].trigger = .5
             g.propose({'right': hands['right']}, actual, {}, {}, dt)
             self.assertIn('right', g.engaged)
-            hands['right'].trigger = .06
+            hands['right'].trigger = 0.
             for _ in range(60):
                 candidate = actual.copy()
                 for s in g.propose(hands, actual, actual.copy(), candidate, dt):
                     q = candidate[FINGERS[s]]
                     self.assertLessEqual(abs(q - g.held.get(s, .022)), dt * SPEED[s] + 1e-12)
-                    g.held[s] = q
-            for s, span in [('left', 1.056), ('right', -1.075)]:
-                self.assertAlmostEqual((g.held[s] - .022) * span / .044, .1)
+                    g.commit(s, q)
+            self.assertAlmostEqual(g.held['left'], .044)
+            self.assertAlmostEqual(g.held['right'], 0.)
             self.assertFalse(g.propose(hands, actual, {}, {}, dt))
             hands['left'].trigger, hands['right'].trigger = 0., 1.
             reverse = {}
             self.assertEqual(set(g.propose(hands, actual, {}, reverse, dt)), set(SIDES))
-            self.assertLess(reverse[FINGERS['left']], g.held['left'])
-            self.assertGreater(reverse[FINGERS['right']], g.held['right'])
+            self.assertAlmostEqual(reverse[FINGERS['left']], .022 - dt * SPEED['left'])
+            self.assertAlmostEqual(reverse[FINGERS['right']], .022 + dt * SPEED['right'])
 
     def test_real_right_first_squeeze_and_reconnect_never_start_by_closing(self):
         g = Grips(self.urdf)
         n = FINGERS['right']
         hand = controllers(pair())['right']
         actual = {n: .022}
-        for start in (.022, .0242):
+        for start in (.022, .044):
+            g.held['right'] = start
             g.reset()
-            for hand.trigger in (0., .06, .30, start / .044 - .001):
+            for hand.trigger in (0., .06, .30, .499):
                 candidate = {}
                 self.assertFalse(g.propose({'right': hand}, actual, {}, candidate, .01))
                 self.assertEqual(candidate[n], start)
                 self.assertNotIn('right', g.engaged)
-                self.assertAlmostEqual(g.status({}, actual, 0.)['right']['pickup_pct'], 100 * start / .044)
+                self.assertAlmostEqual(g.status({}, actual, 0.)['right']['pickup_pct'], 50.)
             hand.trigger = .8
             candidate = {}
             self.assertIn('right', g.propose({'right': hand}, actual, {}, candidate, .01))
-            self.assertAlmostEqual(candidate[n], start + .0004)
+            self.assertAlmostEqual(candidate[n], .022 + .0016)
+            self.assertNotIn('right', g.engaged)
+            g.commit('right', candidate[n])
             self.assertNotIn('pickup_pct', g.status({}, actual, 0.)['right'])
-            g.held['right'] = .0242
         # Retain the full 0% target after engagement, including from 100%.
         for end in (1., 0., 1.):
             hand.trigger = end
             for _ in range(150):
                 candidate = {}
                 if g.propose({'right': hand}, actual, {}, candidate, .01):
-                    g.held['right'] = actual[n] = candidate[n]
+                    g.commit('right', candidate[n])
+                    actual[n] = candidate[n]
             self.assertAlmostEqual(actual[n], end * .044)
         g.reset()
         self.assertFalse(g.propose({'right': hand}, actual, {}, {}, .01))
@@ -469,7 +702,8 @@ class ReadyAndFingerTest(TestCase):
         hands = controllers(pair(trigger=1.))
         n = FINGERS['right']
         g.held['right'] = .0024
-        for actual, trigger, step in [(0., 1., .0002), (.0001, 1., .0004), (0., 0., -.0004)]:
+        g.engaged.add('right')
+        for actual, trigger, step in [(0., 1., .0008), (.0001, 1., .0016), (0., 0., -.0024)]:
             hands['right'].trigger = trigger
             candidate = {}
             g.propose({'right': hands['right']}, {n: actual}, {}, candidate, .01)
@@ -479,8 +713,8 @@ class ReadyAndFingerTest(TestCase):
             hands['right'].trigger = 1.
             candidate = {}
             g.propose({'right': hands['right']}, {n: 0.}, {}, candidate, .01)
-            g.held['right'] = candidate[n]
-        self.assertAlmostEqual(g.held['right'], g.lead['right'])
+            g.commit('right', candidate[n])
+        self.assertAlmostEqual(g.held['right'], .044)
 
     def test_calibrated_grippers_overcome_simulated_starting_friction(self):
         g = Grips(self.urdf)
@@ -492,7 +726,7 @@ class ReadyAndFingerTest(TestCase):
                 candidate = q.copy()
                 for s in g.propose(hands, q, q.copy(), candidate, .0101):
                     n = FINGERS[s]
-                    g.held[s] = candidate[n]
+                    g.commit(s, candidate[n])
                     span = 1.056 if s == 'left' else 1.075
                     # Assumed static friction, using the quantized MIT Kp.
                     if abs(candidate[n] - q[n]) * span / .044 * (24 * 500 / 4095) >= .18:
@@ -510,7 +744,9 @@ class ReadyAndFingerTest(TestCase):
         hands['right'].trigger, hands['right'].index_pressed = 0., True
         g.observe(hands, True)
         actual = dict.fromkeys(FINGERS.values(), 0.)
-        g.propose(hands, actual, {}, {}, .01)
+        candidate = {}
+        for s in g.propose(hands, actual, {}, candidate, .01):
+            g.commit(s, candidate[FINGERS[s]])
         self.assertEqual(g.engaged, {'left'})
         g.held['left'] = .004
         self.assertFalse(g.status(hands, actual, 1.)['left']['lagging'])
@@ -557,8 +793,9 @@ class ReadyAndFingerTest(TestCase):
         hands['left'].trigger = .8
         goal = q.copy()
         self.assertEqual(set(g.propose(hands, q, q.copy(), goal, .01)), {'left'})
-        self.assertAlmostEqual(goal[FINGERS['left']], .00864)
+        self.assertAlmostEqual(goal[FINGERS['left']], .01056)
         self.assertEqual(goal[FINGERS['right']], .022)
+        g.commit('left', goal[FINGERS['left']])
         hands['left'].trigger = 0.
         result = goal.copy()
         self.assertTrue(g.propose(hands, goal, goal.copy(), result, .01))
@@ -566,29 +803,18 @@ class ReadyAndFingerTest(TestCase):
         g.reset()
         self.assertFalse(g.propose(hands, goal, goal.copy(), goal.copy(), .01))
 
-    def test_left_lookahead_requires_recent_motion_toward_goal_and_is_bounded(self):
-        for end, sign in [(.044, 1), (0., -1)]:
-            g = Grips(self.urdf)
-            def advance(i, age=.003, dt=.01):
-                measured = .022 + sign * i * .0004
-                return g.left_lookahead(measured, measured + sign * .0038, end, dt, age)
-            self.assertEqual(advance(0), 0.)
-            self.assertEqual(advance(1), 0.)
-            self.assertAlmostEqual(advance(2), .0004)
-            self.assertEqual(advance(2), 0.)  # stalled feedback
-            self.assertEqual(advance(3), 0.)
-            self.assertEqual(advance(4, age=.05), 0.)
-            self.assertEqual(advance(5), 0.)
-            self.assertEqual(advance(6, dt=.025), 0.)
-            self.assertEqual(advance(9), 0.)
-            self.assertAlmostEqual(advance(12), .00064)
-            self.assertEqual(advance(11), 0.)  # motion in the other direction
-            g.reset()
-            self.assertEqual(advance(13), 0.)
-            self.assertEqual(advance(14), 0.)
-            self.assertEqual(g.left_lookahead(end-sign*.004, end-sign*.001, end, .01, 0.), 0.)
+    def test_return_to_measured_opening_cancels_old_stalled_target(self):
+        g = Grips(self.urdf)
+        g.held = {'left': .044, 'right': 0.}
+        g.engaged.update(SIDES)
+        actual = dict.fromkeys(FINGERS.values(), .022)
+        base, candidate = {}, {}
+        changes = g.propose(controllers(pair(trigger=.5)), actual, base, candidate, .01)
+        self.assertEqual(set(changes), set(SIDES))
+        self.assertEqual(candidate, actual)
+        self.assertEqual(base, {FINGERS[s]: g.held[s] for s in SIDES})
 
-    def test_left_faster_in_both_directions_with_unchanged_endpoints(self):
+    def test_double_speed_in_both_directions_with_unchanged_endpoints(self):
         g = Grips(self.urdf)
         q = dict.fromkeys(FINGERS.values(), 0.)
         for trigger, end in [(1., .044), (0., 0.)]:
@@ -598,19 +824,19 @@ class ReadyAndFingerTest(TestCase):
                 candidate = q.copy()
                 for s in g.propose(hands, q, q.copy(), candidate, .01):
                     n = FINGERS[s]
-                    g.held[s] = q[n] = candidate[n]
+                    g.commit(s, candidate[n])
+                    q[n] = candidate[n]
                     if abs(q[n] - end) < 1e-8:
                         arrival[s] = i
-            self.assertEqual(arrival, {'left': 69, 'right': 110})
+            self.assertEqual(arrival, {'left': 18, 'right': 28})
 
-    def test_obstruction_bounds_reference(self):
+    def test_simulated_stalled_fingers_also_reach_full_reference(self):
         g = Grips()
         q = dict.fromkeys(NAMES, 0.)
         for _ in range(100):
             updated = q.copy()
             for side in g.propose(controllers(pair(trigger=1.)), q, q.copy(), updated, .01):
-                g.held[side] = updated[FINGERS[side]]
+                g.commit(side, updated[FINGERS[side]])
         self.assertEqual(set(g.held), set(SIDES))
         for value in g.held.values():
-            self.assertGreater(value, 0.)
-            self.assertLessEqual(value, .002)
+            self.assertAlmostEqual(value, .044)

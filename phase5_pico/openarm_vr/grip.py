@@ -5,10 +5,7 @@ from .calibrate import MIN_SPAN_RAD, MAX_SPAN_RAD
 from .follow import FINGERS, SIDES
 
 STROKE = .044
-SPEED = {'left': .064, 'right': .040}  # one finger, m/s
-# Mirror hm::Gripper::target. The driver independently enforces this in raw
-# motor radians, even if the encoder is outside the displayed working stroke.
-MOTOR_LEAD_RAD = .10
+SPEED = {'left': .256, 'right': .160}  # one finger, m/s
 
 
 def opening(trigger):
@@ -18,7 +15,6 @@ def opening(trigger):
 class Grips:
     def __init__(self, real_urdf=None):
         self.calibrated = real_urdf is not None
-        self.lead = dict.fromkeys(SIDES, .002)  # uncalibrated GenericSystem only
         if real_urdf is not None:
             # Use the exact snapshot loaded by ros2_control, never re-read a
             # calibration file that may have changed since launch.
@@ -28,7 +24,6 @@ class Grips:
                 span = abs(float(params[s + '_open']) - float(params[s + '_closed']))
                 if not MIN_SPAN_RAD <= span <= MAX_SPAN_RAD:
                     raise ValueError(f'{s} 夹爪标定行程无效')
-                self.lead[s] = STROKE * MOTOR_LEAD_RAD / span
         self.held = {}
         self.sent = dict.fromkeys(SIDES, 0)
         self.peak = dict.fromkeys(SIDES, 0.)
@@ -41,8 +36,6 @@ class Grips:
         # An untouched trigger must not close a gripper that was left open.
         self.engaged = set()
         self.lag = {}
-        self.left_previous = None
-        self.left_motion = self.left_advance = 0.
 
     def observe(self, hands, live):
         # Retain short presses between 10 Hz status updates and across A/pause.
@@ -57,8 +50,16 @@ class Grips:
         # On the real right hand, a slow first squeeze from mid-stroke must
         # not command a close before the trigger reaches the current opening.
         if self.calibrated and side == 'right':
-            return min(STROKE, max(measured, self.held.get(side, measured)))
+            return min(STROKE, max(0., measured))
         return 0.
+
+    def can_pickup(self, side, trigger, measured):
+        return trigger > .05 and opening(trigger) >= self.pickup(side, measured)
+
+    def commit(self, side, target):
+        self.engaged.add(side)
+        self.held[side] = target
+        self.sent[side] += 1
 
     def status(self, hands, actual, now):
         def percent(m):
@@ -84,52 +85,31 @@ class Grips:
                 report[s]['pickup_pct'] = percent(max(.05 * STROKE, self.pickup(s, measured)))
         return report
 
-    def left_lookahead(self, measured, command, goal, dt, feedback_age):
-        # Only compensate one 100 Hz sample of observed travel. The hardware
-        # still bounds its reference against the latest raw motor encoder.
-        previous, motion = self.left_previous, self.left_motion
-        self.left_previous = measured
-        self.left_motion = 0.
-        if (not self.calibrated or previous is None or not .005 <= dt <= .020
-                or not 0. <= feedback_age <= .020 or abs(goal - command) <= self.lead['left']):
-            return 0.
-        step = measured - previous
-        if step * (goal - command) <= 0. or step * (command - measured) <= 0.:
-            return 0.
-        self.left_motion = step
-        if step * motion <= 0.:
-            return 0.
-        return min(abs(step), abs(motion), SPEED['left'] * .010)
-
-    def propose(self, hands, actual, base, candidate, dt, feedback_age=0.):
+    def propose(self, hands, actual, base, candidate, dt):
         changing = {}
         for side, hand in hands.items():
             n = FINGERS[side]
-            q = self.held.get(side, actual[n])
-            base[n] = candidate[n] = q
+            measured = actual[n]
+            before = self.held.get(side, measured)
+            base[n] = candidate[n] = before
             goal = opening(hand.trigger)
-            if side not in self.engaged:
-                if hand.trigger <= .05 or goal < self.pickup(side, actual[n]):
-                    continue
-                self.engaged.add(side)
-            # Avoid building up a large target behind a stalled finger.
-            step = min(.025, dt) * SPEED[side]
-            # The motor can still be moving before the calibrated 0% point.
-            # Ease the last part of this first opening ramp into the lead
-            # limit instead of saturating the command in about 100 ms.
-            if self.calibrated and side == 'right' and actual[n] <= 1e-8 and goal > q >= .05 * STROKE:
-                step *= .5
-            # Clip the last fractional step. Discarding a whole step made
-            # breakaway torque dependent on the ROS timer's jitter.
-            lead = self.lead[side]
-            if side == 'left':
-                self.left_advance = self.left_lookahead(actual[n], q, goal, dt, feedback_age)
-                lead += self.left_advance
-            high = max(0., actual[n] + lead - q)
-            low = min(0., actual[n] - lead - q)
-            delta = max(-step, low, min(step, high, goal - q))
-            if abs(delta) < 1e-8:
+            taking_over = side not in self.engaged
+            if taking_over and not self.can_pickup(side, hand.trigger, measured):
                 continue
-            candidate[n] = q + delta
-            changing[side] = goal
+            # Ramp from feedback on pickup or when reversing across a stalled
+            # finger. Otherwise keep advancing all the way to the trigger goal.
+            crossing = (goal - measured) * (before - measured) <= 0.
+            q = measured if taking_over or crossing else before
+            step = min(.025, dt) * SPEED[side]
+            if self.calibrated and side == 'right' and measured <= 1e-8 and goal > q >= .05 * STROKE:
+                step *= .5
+            target = q + max(-step, min(step, goal - q))
+            if abs(target - before) < 1e-8:
+                # No publish is needed to pick up at the current opening.
+                # Changing targets engage only after a successful scene check.
+                if taking_over and (dt > 0. or abs(goal - before) < 1e-8):
+                    self.engaged.add(side)
+                continue
+            candidate[n] = target
+            changing[side] = (q, goal)
         return changing

@@ -14,8 +14,72 @@ static Gripper right_at_rest(double sign) {
 
 int main() {
   for (double sign : {-1., 1.}) {
+    for (bool right : {false, true}) {
+      Gripper pico;
+      pico.configure(sign * .08, sign * 1.15, right, Gripper::Profile::Pico);
+      pico.hold(pico.closed);
+      const double step = right ? .040 : .064;  // 10 ms at 4.0 or 6.4 rad/s
+      for (double end : {Gripper::stroke, 0.}) {
+        for (int i = 0; i < 55; ++i) {
+          const double before = pico.reference;
+          const double delta = pico.target(end, before, .01) - before;
+          assert(std::abs(delta) <= step + 1e-10);
+          if (i == 0) assert(std::abs(std::abs(delta) - step) < 1e-10);
+          if (right && end > 0. && i == 0) assert(pico.assisting);
+          else assert(pico.command_kp == Gripper::kp);
+        }
+        assert(std::abs(pico.position(pico.reference) - end) < 1e-8);
+      }
+      // Fixed encoder. The reference reaches either end of travel while
+      // the proportional effort stays bounded independently of the error.
+      for (bool opening : {true, false}) {
+        const double measured = pico.closed + (opening ? 0. : pico.span);
+        pico.hold(measured);
+        double peak = 0.;
+        for (int i = 1; i <= 80; ++i) {
+          const double ramp = std::min(Gripper::stroke, i * (right ? .0016 : .00256));
+          const double q = opening ? ramp : Gripper::stroke - ramp;
+          const double prev = pico.reference;
+          const double ref = pico.target(q, measured, .01);
+          assert(std::abs(ref - prev) <= step + 1e-10);
+          if (!opening || !right || i > 15) assert(!pico.assisting);
+          const double limit = pico.assisting ? .90 : .60;
+          const double effort = std::abs(ref - measured) * pico.command_kp;
+          assert(effort <= limit);
+          peak = std::max(peak, effort);
+          // The hardware truncates both MIT fields before transmission.
+          const double encoded_q = std::floor((ref + 12.5) * 65535. / 25.) * 25. / 65535. - 12.5;
+          const double encoded_kp = std::floor(pico.command_kp * 4095. / 500.) * 500. / 4095.;
+          assert(encoded_kp > 0. && std::abs(encoded_q - measured) * encoded_kp <= limit);
+        }
+        assert(peak > (right && opening ? .89 : .59));
+        assert(std::abs(pico.position(pico.reference) - (opening ? Gripper::stroke : 0.)) < 1e-8);
+        assert(!pico.assisting);
+        assert(std::abs(pico.reference - measured) * pico.command_kp > .59);
+        // Returning the trigger to the encoder cancels all stored error.
+        assert(std::abs(pico.target(pico.initial, measured, .01) - measured) < 1e-10);
+        assert(pico.command_kp == Gripper::kp);
+      }
+      const double middle = pico.closed + .5 * pico.span;
+      pico.hold(middle);
+      for (int i = 0; i < 20; ++i) pico.target(Gripper::stroke, middle, .01);
+      // A fresh pickup near feedback releases the old blocked target even
+      // when the new command is still on the opening side of feedback.
+      const double resumed = pico.target(.51 * Gripper::stroke, middle, .01);
+      assert(std::abs(pico.position(resumed) - .51 * Gripper::stroke) < 1e-10);
+      for (double end : {0., Gripper::stroke}) {
+        pico.hold(middle);
+        for (int i = 0; i < 20; ++i) pico.target(end, middle, .01);
+        const double old_error = pico.reference - middle;
+        const double new_error = pico.target(Gripper::stroke - end, middle, .01) - middle;
+        assert(old_error * new_error < 0.);
+        assert(std::abs(std::abs(new_error) - step) < 1e-10);
+        assert(pico.command_kp == Gripper::kp);
+      }
+    }
     const double rest = sign * .04788;
     auto g = right_at_rest(sign);
+    assert(std::abs(g.reference_speed - 1.) < 1e-10);  // standalone diagnostic
     for (int i = 0; i < 100; ++i) {
       assert(g.target(0., rest, .01) == rest);
       assert(g.command_kp == Gripper::kp);

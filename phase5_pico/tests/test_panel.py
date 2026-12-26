@@ -3,7 +3,7 @@
 import json
 import os
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -44,7 +44,7 @@ class PanelTest(unittest.TestCase):
         self.build("simulate")
         self.assertFalse(self.panel.start.isEnabled())
         self.node.create_client.assert_called_once_with(SetBool, "/openarm/vr/enable")
-        for condition in (dict(ready=False), dict(connected=False), dict(enabled=True),
+        for condition in (dict(ready=False), dict(connected=False, ready=False), dict(enabled=True),
                           dict(simulation=False), dict(simulation=None)):
             self.report(**condition)
             self.assertFalse(self.panel.start.isEnabled())
@@ -55,6 +55,26 @@ class PanelTest(unittest.TestCase):
         self.panel.received -= 1.0
         self.panel.request(True)
         self.panel.client.call_async.assert_not_called()
+
+    def test_tracking_loss_does_not_flicker_or_resend_start(self):
+        self.build("real")
+        for connected in (True, False, True, False):
+            self.report(simulation=False, homed=True, connected=connected)
+            self.assertTrue(self.panel.start.isEnabled())
+        self.panel.start.click()
+        self.panel.pending = None
+        for connected in (False, True, False, True):
+            self.report(simulation=False, homed=True, ready=False, enabled=True,
+                        connected=connected, tracking_hold=True, last_pause="手柄数据中断达到 200 ms")
+            self.assertFalse(self.panel.start.isEnabled())
+            self.assertIn("已开启", self.panel.following.text())
+            self.assertIn("等待", self.panel.following.text())
+            self.assertIn("200 ms", self.panel.reply.text())
+        self.report(simulation=False, homed=True, ready=False, enabled=True)
+        self.assertEqual(self.panel.following.text(), "已开启")
+        self.assertNotIn("200 ms", self.panel.reply.text())
+        self.panel.pause.click()
+        self.assertEqual([c.args[0].data for c in self.panel.client.call_async.call_args_list], [True, False])
 
     def test_pause_works_with_pending_start_and_lost_status(self):
         self.build("real")
@@ -67,6 +87,24 @@ class PanelTest(unittest.TestCase):
         self.panel.pause.click()
         calls = self.panel.client.call_async.call_args_list
         self.assertEqual([c.args[0].data for c in calls], [True, False])
+
+    def test_unconfirmed_disconnect_stays_visible_until_off_status(self):
+        self.build("real")
+        self.report(simulation=False, ready=False, homed=True, enabled=True)
+        self.panel.pause.click()
+        future, sent = self.panel.pending
+        future.done.return_value = False
+        self.panel.pending = (future, sent - 6.)
+        with patch('openarm_vr.panel.rclpy'):
+            self.panel.tick()
+        self.report(simulation=False, ready=False, homed=True, enabled=True)
+        self.assertIn("超时", self.panel.reply.text())
+        self.panel.client.call_async.side_effect = RuntimeError('service unavailable')
+        self.panel.pause.click()
+        self.report(simulation=False, ready=False, homed=False, enabled=True, robot_mode="HOMING")
+        self.assertIn("请求失败", self.panel.reply.text())
+        self.report(simulation=False, homed=True)
+        self.assertIn("已断开", self.panel.reply.text())
 
     def test_last_pause_remains_visible_after_tracking_recovers(self):
         self.build("real")

@@ -60,6 +60,7 @@ class Panel(W.QWidget):
         self.node, self.mode = node, mode
         self.state, self.received = {}, None
         self.pending = None
+        self.awaiting_disconnect = False
         self.setWindowTitle(f"OpenArm V1.0 · PICO 4 Ultra · {MODES[mode]}")
         self.setStyleSheet(STYLE)
         layout = W.QVBoxLayout(self)
@@ -124,7 +125,7 @@ class Panel(W.QWidget):
         self.stats = label("", "muted", True)
         layout.addWidget(self.stats)
 
-        self.start, self.pause = W.QPushButton("开启跟随"), W.QPushButton("暂停跟随")
+        self.start, self.pause = W.QPushButton("开启跟随"), W.QPushButton("断开跟随")
         self.start.setObjectName("start")
         self.start.clicked.connect(lambda: self.request(True))
         self.pause.clicked.connect(lambda: self.request(False))
@@ -134,20 +135,20 @@ class Panel(W.QWidget):
             button.setVisible(mode != "preview")
             controls.addWidget(button)
         layout.addLayout(controls)
-        self.reply = label("开启前先松开两侧握持键和扳机。", "muted", True)
+        self.reply = label("仅电脑面板开关跟随。接管前松开两侧握键、扳机和 A 键。", "muted", True)
         self.reply.setVisible(mode != "preview")
         layout.addWidget(self.reply)
         if mode == "preview":
             guide = "只读预览。中指握住移动虚拟手臂，食指预览开合，A 不执行回位。"
         else:
             guide = ("中指按住侧键接管同侧手臂，松开保持。\n"
-                     "右手 A 双臂回到屈肘位，夹爪保持。到位后重新开启跟随。")
+                     "右手 A 双臂回到屈肘位，夹爪保持。回位不改变跟随开关。")
         layout.addWidget(label(guide + "\n右手 B 切换位移和转角倍率（×0.5 / ×1）。", "", True))
         self.finger_info = label("等待夹爪状态", "muted", True)
         layout.addWidget(self.finger_info)
         layout.addStretch()
         if mode == "real":
-            layout.addWidget(label("暂停跟随时电机仍保持使能。关闭窗口将停止整套程序并尝试失能，请先支撑双臂。", "warning", True))
+            layout.addWidget(label("断开跟随时电机仍保持使能。关闭窗口将停止整套程序并尝试失能，请先支撑双臂。", "warning", True))
         elif mode == "simulate":
             layout.addWidget(label("当前仅控制模拟器，不连接真机。", "muted"))
 
@@ -169,6 +170,11 @@ class Panel(W.QWidget):
             state = None
         self.state = state if isinstance(state, dict) else {}
         self.received = time.monotonic() if self.state else None
+        if (self.awaiting_disconnect and self.state.get("enabled") is False
+                and self.state.get("robot_mode") != "HOMING"
+                and self.state.get("simulation") is (self.mode == "simulate")):
+            self.awaiting_disconnect = False
+            self.reply.setText("已断开跟随。")
 
     def fresh(self):
         return self.received is not None and time.monotonic() - self.received < 0.5
@@ -177,20 +183,22 @@ class Panel(W.QWidget):
         s = self.state
         return (self.client is not None and self.fresh() and self.pending is None
                 and s.get("simulation") is (self.mode == "simulate")
-                and s.get("connected") is True and s.get("ready") is True
+                and s.get("ready") is True
                 and s.get("enabled") is False and self.client.service_is_ready())
 
     def request(self, enable):
         if self.client is None:
             return
+        if not enable:
+            self.awaiting_disconnect = True
         if not self.client.service_is_ready():
-            self.reply.setText("跟随服务未连接，无法开启。" if enable else "跟随服务不可用，无法确认已暂停。")
+            self.reply.setText("跟随服务未连接，无法开启。" if enable else "跟随服务不可用，无法确认已断开。")
             return
         if enable and not self.can_start():
             self.reply.setText(self.state.get("start_issue") or "开启条件已变化，请检查面板状态。")
             return
         try:
-            self.node.get_logger().info("面板请求开启跟随" if enable else "面板请求暂停跟随")
+            self.node.get_logger().info("面板请求开启跟随" if enable else "面板请求断开跟随")
             future = self.client.call_async(SetBool.Request(data=enable))
         except Exception as exc:
             self.reply.setText(f"请求失败，当前状态请看上方反馈。{exc}")
@@ -198,7 +206,7 @@ class Panel(W.QWidget):
         # A pause must be sent even while an enable response is outstanding.
         self.pending = (future, time.monotonic())
         self.start.setEnabled(False)
-        self.reply.setText("正在请求开启跟随…" if enable else "正在请求暂停跟随…")
+        self.reply.setText("正在请求开启跟随…" if enable else "正在请求断开跟随…")
 
     def tick(self):
         if not rclpy.ok():
@@ -226,6 +234,25 @@ class Panel(W.QWidget):
                 self.reply.setText("服务响应超时，请核实跟随状态。")
         self.refresh()
 
+    def refresh_reply(self, s, robot, enabled):
+        # Keep a failed or timed-out stop visible until the controller confirms it.
+        if self.awaiting_disconnect or self.pending is not None:
+            return
+        if robot == "HOMING":
+            self.reply.setText("回位期间夹爪保持。回位后松开握键、扳机和 A 键再接管。" if enabled
+                               else "回位期间夹爪保持。到位后可在电脑面板开启跟随。")
+        elif enabled and s.get("tracking_hold") and s.get("last_pause"):
+            self.reply.setText("停发原因　" + s["last_pause"])
+        elif enabled and s.get("homed"):
+            self.reply.setText("跟随开关保持开启。恢复后松开握键、扳机和 A 键，再按需接管。"
+                               if s.get("tracking_hold") else "跟随已开启，按住对应侧握键移动。")
+        elif s.get("homed") and not enabled and self.reply.text().startswith("回位期间"):
+            self.reply.setText("屈肘到位。松开双侧握键、扳机和 A 键后，点击开启跟随。")
+        elif s.get("homed") is False and self.mode != "preview":
+            self.reply.setText("屈肘尚未完成，确认工作区无障碍后可按右手 A 重试。")
+        elif not enabled and s.get("last_pause"):
+            self.reply.setText("上次暂停原因　" + s["last_pause"])
+
     def refresh(self):
         fresh = self.fresh()
         s = self.state if fresh else {}
@@ -234,20 +261,14 @@ class Panel(W.QWidget):
         robot = str(s.get("robot_mode") or "—")
         self.connection.setText("已连接" if connected else ("未连接" if fresh else "等待状态"))
         self.robot.setText(ROBOT_MODES.get(robot, robot))
-        self.pause.setText("停止屈肘" if robot == "HOMING" else "暂停跟随")
-        if robot == "HOMING":
-            self.reply.setText("回位期间停止跟随，夹爪保持。到位后请重新开启跟随。")
-        elif enabled and self.reply.text().startswith("上次暂停原因"):
-            self.reply.setText("跟随已开启，按住对应侧握键移动。")
-        elif s.get("homed") and not enabled and self.reply.text().startswith("回位期间"):
-            self.reply.setText("屈肘到位。松开双侧握键、扳机和 A 键后，点击开启跟随。")
-        elif s.get("homed") is False and self.mode != "preview" and fresh:
-            self.reply.setText("屈肘尚未完成，确认工作区无障碍后可按右手 A 重试。")
+        self.pause.setText("停止屈肘并断开跟随" if robot == "HOMING" and enabled else
+                           "停止屈肘" if robot == "HOMING" else "断开跟随")
+        self.refresh_reply(s, robot, enabled)
         self.finger_info.setText(("食指独立控制夹爪，扣下张开、松开闭合，注意防夹。" if s.get("grippers")
                                   else "夹爪只读，食指仅预览开合。") if fresh else "等待夹爪状态")
-        self.following.setText("仅预览" if self.mode == "preview" else "等待松开" if s.get("tracking_hold") else
-                               ("已开启" if enabled else ("已暂停" if s.get("enabled") is False else "未知")))
-        self.following.setStyleSheet("color: #61dfbf;" if enabled else "")
+        self.following.setText("仅预览" if self.mode == "preview" else "已开启 · 等待" if s.get("tracking_hold") else
+                               ("已开启" if enabled else ("已断开" if s.get("enabled") is False else "未知")))
+        self.following.setStyleSheet("color: #ffd69b;" if s.get("tracking_hold") else "color: #61dfbf;" if enabled else "")
         message = str(s.get("message") or "等待遥操作状态…")
         if self.received is not None and not fresh:
             message = "状态更新中断，当前跟随状态未知。"
@@ -256,12 +277,11 @@ class Panel(W.QWidget):
         elif fresh and self.client is not None and not self.client.service_is_ready():
             message = "电脑面板未连上跟随服务，请等待连接。"
         elif fresh and not enabled and robot != "HOMING" and self.mode != "preview":
-            if s.get("last_pause"):
-                self.reply.setText("上次暂停原因　" + s["last_pause"])
             if s.get("start_issue") and s.get("homed"):
                 message = s["start_issue"]
-            elif s.get("ready") and not any((s.get("grips") or {}).values()):
-                message = "已就绪，请在电脑面板点击开启跟随。"
+            elif s.get("ready"):
+                message = ("已就绪，请在电脑面板点击开启跟随。" if connected
+                           else "可点击开启跟随，等待双手柄恢复定位后再接管。")
         self.message.setText(message)
         for side, (grip, trigger, bar) in self.hands.items():
             g = s["grips"].get(side) if connected and isinstance(s.get("grips"), dict) else None
